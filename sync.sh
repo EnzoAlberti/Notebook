@@ -63,7 +63,8 @@ check_github_private() {
   fi
 
   # Secondary check: unauthenticated HTTPS read must fail on private repos
-  if GIT_TERMINAL_PROMPT=0 git ls-remote "https://github.com/${owner_repo}.git" HEAD >/dev/null 2>&1; then
+  if GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 \
+     git -C "${TMPDIR:-/tmp}" -c credential.helper= ls-remote "https://github.com/${owner_repo}.git" HEAD >/dev/null 2>&1; then
     echo "BLOCKED: Repository '${owner_repo}' is publicly readable without authentication."
     return 1
   fi
