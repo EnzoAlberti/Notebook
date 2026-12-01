@@ -1,6 +1,8 @@
 # Plaintext & encrypted vaults (never push to code branch)
 notebooks/
 vault.enc
+vault.enc.prev
+vault.enc.prev.tmp
 vault.enc.tmp
 vault.key.enc
 vault.key.enc.tmp

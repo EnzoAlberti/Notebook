@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+import argparse
+import errno
+import hashlib
 import hmac
 import io
 import json
@@ -12,6 +15,7 @@ import sys
 import tarfile
 import tempfile
 import threading
+import time
 import webbrowser
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -24,15 +28,23 @@ ORIGIN = f"http://{HOST}:{PORT}"
 
 BASE_DIR = Path(__file__).resolve().parent
 VAULT_FILE = BASE_DIR / "vault.enc"
+PREV_VAULT_FILE = BASE_DIR / "vault.enc.prev"
 KEY_FILE = BASE_DIR / "vault.key.enc"
 INDEX_FILE = BASE_DIR / "index.html"
 LEGACY_DIR = BASE_DIR / "notebooks"
+LAST_SYNC_FILE = BASE_DIR / ".last_sync"
+SYNC_CONF_FILE = BASE_DIR / "sync.conf"
 
+ENTRY_TOKEN: str | None = secrets.token_urlsafe(32)
 SESSION_TOKEN = secrets.token_urlsafe(32)
 CSRF_TOKEN = secrets.token_urlsafe(32)
 
 PUBLIC_KEY: str = ""
 NOTES: dict[str, str] = {}
+LAST_SAVED_DIGEST: bytes = b""
+VAULT_UNLOCKED: bool = False
+LAST_ACTIVITY: float = time.monotonic()
+STOP_EVENT = threading.Event()
 LOCK = threading.Lock()
 HTTPD: HTTPServer | None = None
 
@@ -50,6 +62,72 @@ DEFAULT_NOTE = (
 )
 
 
+def disable_core_dumps():
+    """Disables core dumps on Unix systems to prevent RAM from leaking on crash."""
+    try:
+        import resource
+
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    except (ImportError, ValueError, OSError):
+        pass
+
+
+def warn_if_swap_active(swaps_path: Path = Path("/proc/swaps")) -> bool:
+    """Checks /proc/swaps on Linux and warns discreetly if disk-backed swap is active."""
+    try:
+        if not swaps_path.is_file():
+            return False
+        lines = swaps_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return False
+
+    disk_swaps = []
+    for line in lines[1:]:
+        parts = line.split()
+        if parts and not parts[0].startswith("/dev/zram"):
+            disk_swaps.append(parts[0])
+
+    if disk_swaps:
+        print(
+            "Note: Active disk swap detected (/proc/swaps). "
+            "Ensure OS swap is encrypted so RAM pages are not paged in plaintext.",
+            file=sys.stderr,
+        )
+        return True
+    return False
+
+
+def wipe_bytearray(buf: bytearray):
+    """Overwrites every byte of a mutable buffer in place with 0x00."""
+    for i in range(len(buf)):
+        buf[i] = 0
+
+
+def _read_cmd_into_bytearray(cmd: list[str], quiet_stderr: bool = False) -> bytearray:
+    """Reads command stdout directly into a mutable bytearray without immutable bytes copies."""
+    stderr_target = subprocess.DEVNULL if quiet_stderr else None
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=stderr_target, bufsize=0)
+    out = bytearray()
+    chunk = bytearray(4096)
+    try:
+        assert proc.stdout is not None
+        while True:
+            n = proc.stdout.readinto(chunk)
+            if not n:
+                break
+            out.extend(memoryview(chunk)[:n])
+    finally:
+        wipe_bytearray(chunk)
+        if proc.stdout is not None:
+            proc.stdout.close()
+
+    rc = proc.wait()
+    if rc != 0:
+        wipe_bytearray(out)
+        raise subprocess.CalledProcessError(rc, cmd)
+    return out
+
+
 def require_age():
     if not shutil.which("age") or not shutil.which("age-keygen"):
         print("Error: 'age' and 'age-keygen' are required.", file=sys.stderr)
@@ -62,19 +140,27 @@ def safe_name(name: str) -> str:
     return re.sub(r"[^\w\- ]+", "", name, flags=re.UNICODE).strip()
 
 
-def extract_pubkey(identity_text: str) -> str:
-    m = re.search(r"age1[0-9a-z]+", identity_text)
+def extract_pubkey(identity: bytes | bytearray | str) -> str:
+    if isinstance(identity, str):
+        m = re.search(r"age1[0-9a-z]+", identity)
+        if not m:
+            raise ValueError("Could not find public key inside identity.")
+        return m.group(0)
+    m = re.search(rb"age1[0-9a-z]+", identity)
     if not m:
         raise ValueError("Could not find public key inside identity.")
-    return m.group(0)
+    return m.group(0).decode("ascii")
 
 
-def age_decrypt_with_ram_key(secret_key_bytes: bytes, target_file: Path) -> bytes:
+def age_decrypt_with_ram_key(secret_key_bytes: bytes | bytearray, target_file: Path) -> bytes:
     """Decrypts vault.enc using an identity key held only in RAM."""
     if Path("/dev/fd").exists():
         r_fd, w_fd = os.pipe()
         try:
-            os.write(w_fd, secret_key_bytes)
+            mv = memoryview(secret_key_bytes)
+            written = 0
+            while written < len(mv):
+                written += os.write(w_fd, mv[written:])
         finally:
             os.close(w_fd)
         try:
@@ -110,8 +196,21 @@ def age_decrypt_with_ram_key(secret_key_bytes: bytes, target_file: Path) -> byte
         Path(tmp_path).unlink(missing_ok=True)
 
 
+def _notes_digest() -> bytes:
+    h = hashlib.sha256()
+    for name, content in sorted(NOTES.items()):
+        name_b = name.encode("utf-8")
+        content_b = content.encode("utf-8")
+        h.update(len(name_b).to_bytes(8, "big"))
+        h.update(name_b)
+        h.update(len(content_b).to_bytes(8, "big"))
+        h.update(content_b)
+    return h.digest()
+
+
 def save_vault_locked():
     """Packs NOTES from RAM into an in-memory tar.gz and encrypts atomically with age."""
+    global LAST_SAVED_DIGEST
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
         for name, content in sorted(NOTES.items()):
@@ -121,6 +220,7 @@ def save_vault_locked():
             tar.addfile(info, io.BytesIO(raw))
 
     tmp = VAULT_FILE.with_suffix(".enc.tmp")
+    prev_tmp = BASE_DIR / "vault.enc.prev.tmp"
     try:
         subprocess.run(
             ["age", "-r", PUBLIC_KEY, "-o", str(tmp)],
@@ -128,34 +228,46 @@ def save_vault_locked():
             check=True,
         )
         os.chmod(tmp, 0o600)
+        if VAULT_FILE.exists():
+            shutil.copyfile(VAULT_FILE, prev_tmp)
+            os.chmod(prev_tmp, 0o600)
+            os.replace(prev_tmp, PREV_VAULT_FILE)
         os.replace(tmp, VAULT_FILE)
+        LAST_SAVED_DIGEST = _notes_digest()
     except Exception:
         tmp.unlink(missing_ok=True)
+        prev_tmp.unlink(missing_ok=True)
         raise
 
 
+def save_if_dirty_locked():
+    if not PUBLIC_KEY:
+        return
+    if not VAULT_FILE.exists() or _notes_digest() != LAST_SAVED_DIGEST:
+        save_vault_locked()
+
+
 def init_or_unlock_vault():
-    global PUBLIC_KEY, NOTES
+    global PUBLIC_KEY, NOTES, LAST_SAVED_DIGEST, VAULT_UNLOCKED
     os.umask(0o077)
     require_age()
 
     if not KEY_FILE.exists():
         print("First run: creating an encrypted age vault key (vault.key.enc).")
         print("Use a strong passphrase (4+ random words or 16+ random characters).\n")
-        gen = subprocess.run(["age-keygen"], capture_output=True, check=True)
-        key_bytes = gen.stdout
-        key_text = key_bytes.decode("utf-8")
-        PUBLIC_KEY = extract_pubkey(key_text)
-
+        key_buf = _read_cmd_into_bytearray(["age-keygen"], quiet_stderr=True)
         tmp_key = KEY_FILE.with_suffix(".enc.tmp")
         try:
-            subprocess.run(["age", "-p", "-o", str(tmp_key)], input=key_bytes, check=True)
+            PUBLIC_KEY = extract_pubkey(key_buf)
+            subprocess.run(["age", "-p", "-o", str(tmp_key)], input=key_buf, check=True)
             os.chmod(tmp_key, 0o600)
             os.replace(tmp_key, KEY_FILE)
         except subprocess.CalledProcessError:
             tmp_key.unlink(missing_ok=True)
             print("Key creation aborted.", file=sys.stderr)
             sys.exit(1)
+        finally:
+            wipe_bytearray(key_buf)
 
         if LEGACY_DIR.is_dir() and any(LEGACY_DIR.glob("*.txt")):
             ans = input("Found plaintext files in notebooks/. Import them into the encrypted vault? [Y/n] ").strip().lower()
@@ -170,28 +282,30 @@ def init_or_unlock_vault():
             NOTES["welcome"] = DEFAULT_NOTE
 
         save_vault_locked()
+        VAULT_UNLOCKED = True
         print("Vault initialized and encrypted.\n")
         return
 
     print("Unlocking vault.key.enc ...")
     try:
-        dec_key = subprocess.run(["age", "-d", str(KEY_FILE)], stdout=subprocess.PIPE, check=True)
+        secret_buf = _read_cmd_into_bytearray(["age", "-d", str(KEY_FILE)])
     except subprocess.CalledProcessError:
         print("Failed to unlock vault key (wrong passphrase or aborted).", file=sys.stderr)
         sys.exit(1)
 
-    secret_bytes = dec_key.stdout
-    PUBLIC_KEY = extract_pubkey(secret_bytes.decode("utf-8"))
+    tar_bytes: bytes | None = None
+    try:
+        PUBLIC_KEY = extract_pubkey(secret_buf)
+        if VAULT_FILE.exists():
+            try:
+                tar_bytes = age_decrypt_with_ram_key(secret_buf, VAULT_FILE)
+            except subprocess.CalledProcessError:
+                print("Failed to decrypt vault.enc (corrupted or tampered file).", file=sys.stderr)
+                sys.exit(1)
+    finally:
+        wipe_bytearray(secret_buf)
 
-    if VAULT_FILE.exists():
-        try:
-            tar_bytes = age_decrypt_with_ram_key(secret_bytes, VAULT_FILE)
-        except subprocess.CalledProcessError:
-            print("Failed to decrypt vault.enc (corrupted or tampered file).", file=sys.stderr)
-            sys.exit(1)
-        finally:
-            secret_bytes = b""
-
+    if tar_bytes is not None:
         with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:gz") as tar:
             for member in tar.getmembers():
                 if member.isfile() and member.name.endswith(".txt"):
@@ -199,20 +313,90 @@ def init_or_unlock_vault():
                     f = tar.extractfile(member)
                     if clean and f:
                         NOTES[clean] = f.read().decode("utf-8")
+        LAST_SAVED_DIGEST = _notes_digest()
     else:
-        secret_bytes = b""
         NOTES["welcome"] = DEFAULT_NOTE
         save_vault_locked()
 
+    VAULT_UNLOCKED = True
     print(f"Vault unlocked in RAM ({len(NOTES)} notebook(s)).\n")
 
 
 def wipe_memory():
-    global PUBLIC_KEY
+    global PUBLIC_KEY, LAST_SAVED_DIGEST
     for k in list(NOTES.keys()):
         NOTES[k] = ""
     NOTES.clear()
     PUBLIC_KEY = ""
+    LAST_SAVED_DIGEST = b""
+
+
+def lock_and_wipe_locked():
+    global VAULT_UNLOCKED, ENTRY_TOKEN
+    if VAULT_UNLOCKED:
+        save_if_dirty_locked()
+        VAULT_UNLOCKED = False
+    wipe_memory()
+    ENTRY_TOKEN = None
+
+
+def touch_activity():
+    global LAST_ACTIVITY
+    LAST_ACTIVITY = time.monotonic()
+
+
+def read_last_sync_vault_hash(last_sync_path: Path = LAST_SYNC_FILE) -> str | None:
+    """Reads the baseline SHA-256 hash for vault.enc recorded by sync.sh."""
+    try:
+        if not last_sync_path.is_file():
+            return None
+        for line in last_sync_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].lstrip("*") == "vault.enc":
+                return parts[0].lower()
+    except OSError:
+        return None
+    return None
+
+
+def warn_if_unsynced_changes(
+    vault_path: Path = VAULT_FILE,
+    last_sync_path: Path = LAST_SYNC_FILE,
+    sync_conf_path: Path = SYNC_CONF_FILE,
+) -> bool:
+    """Compares vault.enc against .last_sync on shutdown and warns if local changes need push."""
+    if not vault_path.is_file():
+        return False
+
+    if last_sync_path.is_file():
+        baseline_hash = read_last_sync_vault_hash(last_sync_path)
+        current_hash = hashlib.sha256(vault_path.read_bytes()).hexdigest().lower()
+        if baseline_hash != current_hash:
+            print("Note: Local vault has unpushed changes since last sync. Run './sync.sh push' to sync.")
+            return True
+        return False
+
+    if sync_conf_path.is_file():
+        print("Note: Sync is configured, but no .last_sync baseline exists yet. Run './sync.sh push' to sync.")
+        return True
+
+    return False
+
+
+def _inactivity_watchdog(timeout_seconds: float):
+    while not STOP_EVENT.is_set():
+        remaining = timeout_seconds - (time.monotonic() - LAST_ACTIVITY)
+        if remaining <= 0:
+            should_shutdown = False
+            with LOCK:
+                if VAULT_UNLOCKED:
+                    lock_and_wipe_locked()
+                    should_shutdown = True
+            if should_shutdown and HTTPD is not None:
+                print("\nAuto-lock: inactivity timeout reached. Vault saved and locking...", flush=True)
+                HTTPD.shutdown()
+            return
+        STOP_EVENT.wait(timeout=min(remaining, 1.0))
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -272,7 +456,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json(403, {"error": "Cross-site request blocked"})
             return False
         origin = self.headers.get("Origin")
-        if origin and origin != ORIGIN:
+        if origin and origin != f"http://{HOST}:{PORT}":
             self._json(403, {"error": "Invalid Origin"})
             return False
         if not self._has_valid_session():
@@ -282,6 +466,7 @@ class Handler(BaseHTTPRequestHandler):
         if not hmac.compare_digest(csrf, CSRF_TOKEN):
             self._json(403, {"error": "Invalid CSRF token"})
             return False
+        touch_activity()
         return True
 
     def _read_json(self):
@@ -294,6 +479,7 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        global ENTRY_TOKEN
         if not self._valid_host():
             return self._send(403, b"Forbidden: invalid Host", "text/plain")
 
@@ -302,7 +488,13 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/":
             qs = parse_qs(parsed.query)
             if "token" in qs:
-                if hmac.compare_digest(qs["token"][0], SESSION_TOKEN):
+                provided = qs["token"][0]
+                with LOCK:
+                    valid = ENTRY_TOKEN is not None and hmac.compare_digest(provided, ENTRY_TOKEN)
+                    if valid:
+                        ENTRY_TOKEN = None
+                if valid:
+                    touch_activity()
                     return self._send(
                         302,
                         b"",
@@ -312,7 +504,7 @@ class Handler(BaseHTTPRequestHandler):
                             "Set-Cookie": f"nb_session={SESSION_TOKEN}; HttpOnly; SameSite=Strict; Path=/",
                         },
                     )
-                return self._send(403, b"Invalid session token.", "text/plain")
+                return self._send(403, b"Invalid or expired entry token.", "text/plain")
 
             if not self._has_valid_session():
                 return self._send(
@@ -321,6 +513,7 @@ class Handler(BaseHTTPRequestHandler):
                     "text/plain",
                 )
 
+            touch_activity()
             nonce = secrets.token_urlsafe(16)
             html = (
                 INDEX_FILE.read_text(encoding="utf-8")
@@ -378,8 +571,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if self.path == "/api/lock":
             with LOCK:
-                save_vault_locked()
-                wipe_memory()
+                lock_and_wipe_locked()
             self._json(200, {"ok": True})
             if HTTPD:
                 threading.Thread(target=HTTPD.shutdown, daemon=True).start()
@@ -449,6 +641,7 @@ def handle_sigterm(signum, frame):
     if HTTPD:
         threading.Thread(target=HTTPD.shutdown, daemon=True).start()
 
+
 def open_browser(url: str):
     if shutil.which("xdg-open"):
         subprocess.Popen(
@@ -460,14 +653,85 @@ def open_browser(url: str):
     else:
         webbrowser.open(url)
 
-if __name__ == "__main__":
-    init_or_unlock_vault()
-    signal.signal(signal.SIGTERM, handle_sigterm)
 
-    HTTPD = HTTPServer((HOST, PORT), Handler)
-    url = f"{ORIGIN}/?token={SESSION_TOKEN}"
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Notebook — Local-first encrypted digital notebook")
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=8080,
+        metavar="PORT",
+        help="Local TCP port on 127.0.0.1 (default: 8080)",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        metavar="MINUTES",
+        help="Auto-lock and stop the server after MINUTES of inactivity",
+    )
+    parser.add_argument(
+        "--no-open",
+        action="store_true",
+        help="Do not open the authenticated URL automatically in a browser",
+    )
+    args = parser.parse_args(argv)
+    if not (1 <= args.port <= 65535):
+        parser.error("--port must be between 1 and 65535")
+    if args.timeout is not None and args.timeout <= 0:
+        parser.error("--timeout must be greater than 0")
+    return args
+
+
+def bind_server(host: str, port: int) -> HTTPServer:
+    try:
+        return HTTPServer((host, port), Handler)
+    except OSError as e:
+        if e.errno == errno.EADDRINUSE:
+            print(
+                f"Error: Port {port} on {host} is already in use. "
+                f"Stop the other instance or run with '--port <PORT>'.",
+                file=sys.stderr,
+            )
+        else:
+            print(f"Error: Could not bind to {host}:{port} ({e.strerror or e}).", file=sys.stderr)
+        sys.exit(1)
+
+
+def main():
+    global PORT, ORIGIN, HTTPD
+    args = parse_args()
+    disable_core_dumps()
+    warn_if_swap_active()
+
+    PORT = args.port
+    ORIGIN = f"http://{HOST}:{PORT}"
+
+    require_age()
+    HTTPD = bind_server(HOST, PORT)
+    try:
+        init_or_unlock_vault()
+    except BaseException:
+        HTTPD.server_close()
+        HTTPD = None
+        raise
+
+    signal.signal(signal.SIGTERM, handle_sigterm)
+    STOP_EVENT.clear()
+    touch_activity()
+
+    if args.timeout is not None:
+        mins = int(args.timeout) if args.timeout.is_integer() else args.timeout
+        print(f"Auto-lock enabled: {mins} minute(s) of inactivity.")
+        threading.Thread(
+            target=_inactivity_watchdog,
+            args=(args.timeout * 60.0,),
+            daemon=True,
+        ).start()
+
+    url = f"{ORIGIN}/?token={ENTRY_TOKEN}"
     print(f"Authenticated URL: {url}")
-    if "--no-open" not in sys.argv:
+    if not args.no_open:
         threading.Timer(0.3, open_browser, args=(url,)).start()
     print("Press Ctrl+C or click 'lock' in the UI to wipe RAM and stop.")
     try:
@@ -475,7 +739,13 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         pass
     finally:
+        STOP_EVENT.set()
         with LOCK:
-            wipe_memory()
+            lock_and_wipe_locked()
         HTTPD.server_close()
         print("\nRAM wiped. Vault locked.")
+        warn_if_unsynced_changes()
+
+
+if __name__ == "__main__":
+    main()
