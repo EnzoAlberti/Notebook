@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+cd "$(dirname "$(readlink -f "$0")")"
+
 CMD="${1:-}"
 ARG="${2:-}"
 CONF="sync.conf"

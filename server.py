@@ -12,6 +12,7 @@ import sys
 import tarfile
 import tempfile
 import threading
+import webbrowser
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -448,15 +449,27 @@ def handle_sigterm(signum, frame):
     if HTTPD:
         threading.Thread(target=HTTPD.shutdown, daemon=True).start()
 
+def open_browser(url: str):
+    if shutil.which("xdg-open"):
+        subprocess.Popen(
+            ["xdg-open", url],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    else:
+        webbrowser.open(url)
 
 if __name__ == "__main__":
     init_or_unlock_vault()
     signal.signal(signal.SIGTERM, handle_sigterm)
 
     HTTPD = HTTPServer((HOST, PORT), Handler)
-    print("Open this one-time authenticated URL:")
-    print(f"  {ORIGIN}/?token={SESSION_TOKEN}")
-    print("\nPress Ctrl+C or click 'lock' in the UI to wipe RAM and stop.")
+    url = f"{ORIGIN}/?token={SESSION_TOKEN}"
+    print(f"Authenticated URL: {url}")
+    if "--no-open" not in sys.argv:
+        threading.Timer(0.3, open_browser, args=(url,)).start()
+    print("Press Ctrl+C or click 'lock' in the UI to wipe RAM and stop.")
     try:
         HTTPD.serve_forever()
     except KeyboardInterrupt:
