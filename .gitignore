@@ -5,9 +5,13 @@ vault.enc.tmp
 vault.key.enc
 vault.key.enc.tmp
 vault.sha256
+*.bak
 
-# Local sync config & private vault mirror
+# Local sync config, baseline, backups & private vault mirror
 sync.conf
+.last_sync
+.last_sync.tmp
+.vault_backups/
 .vault-repo/
 
 __pycache__/
