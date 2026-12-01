@@ -1,0 +1,881 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="csrf-token" content="__CSRF_TOKEN__">
+  <title>Notebook</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      height: 100%;
+      background: #000;
+      color: #e5e5e5;
+      font-family: ui-monospace, "Cascadia Code", "JetBrains Mono", monospace;
+    }
+
+    .layout {
+      display: grid;
+      grid-template-columns: 230px 1fr 230px;
+      gap: 28px;
+      height: 100vh;
+      padding: 24px 20px;
+    }
+
+    .panel {
+      border: 1px solid #3a3a3a;
+      display: flex;
+      flex-direction: column;
+      height: 78vh;
+      align-self: center;
+      overflow: hidden;
+    }
+
+    .panel-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 10px 12px;
+      border-bottom: 1px solid #262626;
+      font-size: 13px;
+      color: #aaa;
+      text-transform: lowercase;
+    }
+
+    .search-box {
+      padding: 8px 10px;
+      border-bottom: 1px solid #222;
+    }
+
+    #searchInput {
+      width: 100%;
+      background: #0b0b0b;
+      border: 1px solid #2e2e2e;
+      color: #e5e5e5;
+      font-family: inherit;
+      font-size: 12px;
+      padding: 5px 8px;
+      outline: none;
+    }
+    #searchInput:focus { border-color: #777; }
+
+    .btn-add {
+      background: none;
+      border: 1px solid #444;
+      color: #e5e5e5;
+      width: 22px;
+      height: 22px;
+      cursor: pointer;
+      font-size: 15px;
+      line-height: 1;
+    }
+    .btn-add:hover { border-color: #fff; }
+
+    .list {
+      list-style: none;
+      overflow-y: auto;
+      padding: 6px 0;
+      flex: 1;
+    }
+
+    .list li {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 7px 12px;
+      cursor: pointer;
+      font-size: 13px;
+      color: #bbb;
+      gap: 6px;
+    }
+    .list li:hover { background: #141414; color: #fff; }
+    .list li.active { background: #1e1e1e; color: #fff; border-left: 2px solid #fff; }
+
+    .nb-name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      flex: 1;
+    }
+
+    .search-item {
+      flex-direction: column !important;
+      align-items: flex-start !important;
+      gap: 2px !important;
+    }
+    .search-snippet {
+      font-size: 11px;
+      color: #666;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      width: 100%;
+    }
+
+    .btn-del {
+      background: none;
+      border: none;
+      color: #555;
+      cursor: pointer;
+      font-size: 14px;
+      padding: 0 3px;
+    }
+    .btn-del:hover { color: #ff5555; }
+
+    .topic-2 { padding-left: 22px !important; font-size: 12px !important; color: #999 !important; }
+    .topic-3 { padding-left: 32px !important; font-size: 12px !important; color: #777 !important; }
+    .empty-hint { padding: 12px; font-size: 12px; color: #555; line-height: 1.5; cursor: default !important; }
+    .empty-hint:hover { background: none !important; color: #555 !important; }
+
+    .editor-wrap {
+      display: flex;
+      flex-direction: column;
+      max-width: 780px;
+      width: 100%;
+      margin: 0 auto;
+      height: 100%;
+      min-height: 0;
+    }
+
+    .title-bar {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      margin-bottom: 12px;
+      gap: 5px;
+    }
+
+    #title {
+      font-size: 18px;
+      font-weight: normal;
+      padding: 4px 24px 7px;
+      border-bottom: 1px solid #666;
+      min-width: 240px;
+      text-align: center;
+      color: #fff;
+      cursor: pointer;
+    }
+    #title:hover { border-bottom-color: #fff; }
+
+    #status {
+      font-size: 11px;
+      color: #555;
+      height: 14px;
+    }
+
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      padding-bottom: 12px;
+      margin-bottom: 8px;
+      border-bottom: 1px solid #1e1e1e;
+    }
+
+    .tb-btn {
+      background: #0a0a0a;
+      border: 1px solid #2d2d2d;
+      color: #bbb;
+      font-family: inherit;
+      font-size: 12px;
+      padding: 3px 8px;
+      cursor: pointer;
+      transition: border-color 0.1s, color 0.1s;
+    }
+    .tb-btn:hover { border-color: #777; color: #fff; }
+    .tb-btn.active { background: #fff; color: #000; border-color: #fff; }
+    .tb-btn.danger:hover { border-color: #ff5555; color: #ff5555; }
+
+    .tb-sep {
+      width: 1px;
+      height: 16px;
+      background: #2a2a2a;
+      margin: 0 4px;
+    }
+
+    #editor {
+      flex: 1;
+      width: 100%;
+      background-color: #000;
+      background-image: repeating-linear-gradient(
+        to bottom,
+        transparent 0px,
+        transparent 31px,
+        #1f1f1f 31px,
+        #1f1f1f 32px
+      );
+      background-attachment: local;
+      color: #e5e5e5;
+      border: none;
+      outline: none;
+      resize: none;
+      font-family: inherit;
+      font-size: 15px;
+      line-height: 32px;
+      padding: 0 8px;
+      caret-color: #fff;
+    }
+
+    #preview {
+      flex: 1;
+      width: 100%;
+      overflow-y: auto;
+      padding: 6px 10px 32px;
+      font-size: 15px;
+      line-height: 1.75;
+      color: #ddd;
+      display: none;
+    }
+    #preview h1 { font-size: 22px; color: #fff; border-bottom: 1px solid #2a2a2a; padding-bottom: 4px; margin: 18px 0 10px; }
+    #preview h2 { font-size: 18px; color: #fff; margin: 16px 0 8px; }
+    #preview h3 { font-size: 15px; color: #ccc; margin: 14px 0 6px; }
+    #preview p { margin: 8px 0; }
+    #preview ul, #preview ol { margin: 8px 0 8px 22px; }
+    #preview li { margin: 3px 0; }
+    #preview li.task-item { list-style: none; margin-left: -18px; display: flex; align-items: center; gap: 8px; }
+    #preview li.task-item input { accent-color: #fff; cursor: pointer; }
+    #preview li.task-done { color: #666; text-decoration: line-through; }
+    #preview blockquote { border-left: 2px solid #555; padding-left: 12px; color: #999; margin: 10px 0; }
+    #preview code { background: #161616; border: 1px solid #2a2a2a; padding: 1px 5px; font-size: 13px; color: #f0f0f0; }
+    #preview pre { background: #0d0d0d; border: 1px solid #2a2a2a; padding: 12px; overflow-x: auto; margin: 12px 0; }
+    #preview pre code { background: none; border: none; padding: 0; font-size: 13px; }
+    #preview hr { border: none; border-top: 1px solid #333; margin: 16px 0; }
+    #preview strong { color: #fff; }
+    #preview del { color: #777; }
+
+    .footer-bar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding-top: 8px;
+      margin-top: 6px;
+      border-top: 1px solid #1a1a1a;
+      font-size: 11px;
+      color: #555;
+    }
+
+    .locked-screen {
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      color: #888;
+      font-size: 14px;
+    }
+    .locked-screen strong { color: #fff; font-weight: normal; font-size: 16px; }
+
+    @media (max-width: 860px) {
+      .layout { grid-template-columns: 1fr; height: auto; }
+      .panel { height: auto; max-height: 220px; }
+      #editor, #preview { min-height: 60vh; }
+    }
+  </style>
+</head>
+<body>
+  <div class="layout" id="app">
+    <aside class="panel">
+      <div class="panel-header">
+        <span>notebooks</span>
+        <button class="btn-add" id="newBtn" title="New notebook">+</button>
+      </div>
+      <div class="search-box">
+        <input type="text" id="searchInput" placeholder="Search... (Ctrl+K)" autocomplete="off">
+      </div>
+      <ul class="list" id="notebookList"></ul>
+    </aside>
+
+    <main class="editor-wrap">
+      <div class="title-bar">
+        <h1 id="title" title="Click to rename">—</h1>
+        <span id="status"></span>
+      </div>
+
+      <div class="toolbar">
+        <button class="tb-btn" data-action="bold" title="Bold (Ctrl+B)"><b>B</b></button>
+        <button class="tb-btn" data-action="italic" title="Italic (Ctrl+I)"><i>I</i></button>
+        <button class="tb-btn" data-action="strike" title="Strikethrough (Ctrl+Shift+X)"><s>S</s></button>
+        <button class="tb-btn" data-action="code" title="Code (Ctrl+E)">&lt;/&gt;</button>
+        <span class="tb-sep"></span>
+        <button class="tb-btn" data-action="h1" title="Heading 1">H1</button>
+        <button class="tb-btn" data-action="h2" title="Heading 2">H2</button>
+        <button class="tb-btn" data-action="h3" title="Heading 3">H3</button>
+        <span class="tb-sep"></span>
+        <button class="tb-btn" data-action="list" title="Toggle bullet list">• list</button>
+        <button class="tb-btn" data-action="task" title="Toggle checklist">☐ task</button>
+        <button class="tb-btn" data-action="quote" title="Toggle quote">&gt; quote</button>
+        <button class="tb-btn" data-action="hr" title="Divider">---</button>
+        <span class="tb-sep"></span>
+        <button class="tb-btn" id="previewBtn" title="Toggle Preview (Ctrl+P)">preview</button>
+        <button class="tb-btn" id="exportBtn" title="Download .txt">export</button>
+        <button class="tb-btn danger" id="lockBtn" title="Save, wipe RAM and stop server">lock</button>
+      </div>
+
+      <textarea id="editor" spellcheck="false" placeholder="# New topic..."></textarea>
+      <div id="preview"></div>
+
+      <div class="footer-bar">
+        <span id="stats">0 words · 0 chars · 0 lines</span>
+        <span>RAM vault · Ctrl+S save · Ctrl+P preview · Ctrl+K search</span>
+      </div>
+    </main>
+
+    <aside class="panel">
+      <div class="panel-header">
+        <span>topics</span>
+      </div>
+      <ul class="list" id="topicList"></ul>
+    </aside>
+  </div>
+
+  <script nonce="__CSP_NONCE__">
+    const CSRF_TOKEN = document.querySelector('meta[name="csrf-token"]').content;
+    const notebookList = document.getElementById("notebookList");
+    const topicList = document.getElementById("topicList");
+    const editor = document.getElementById("editor");
+    const preview = document.getElementById("preview");
+    const titleEl = document.getElementById("title");
+    const statusEl = document.getElementById("status");
+    const statsEl = document.getElementById("stats");
+    const newBtn = document.getElementById("newBtn");
+    const previewBtn = document.getElementById("previewBtn");
+    const exportBtn = document.getElementById("exportBtn");
+    const lockBtn = document.getElementById("lockBtn");
+    const searchInput = document.getElementById("searchInput");
+
+    let current = null;
+    let saveTimer = null;
+    let searchTimer = null;
+    let isPreview = false;
+
+    async function api(url, opts = {}) {
+      const headers = Object.assign({ "X-CSRF-Token": CSRF_TOKEN }, opts.headers || {});
+      const res = await fetch(url, Object.assign({ credentials: "same-origin" }, opts, { headers }));
+      if (res.status === 401 || res.status === 403) {
+        statusEl.textContent = "session locked";
+      }
+      return res.json();
+    }
+
+    async function loadNotebooks(selectName = null) {
+      const list = await api("/api/notebooks");
+      if (!Array.isArray(list)) return;
+      renderNotebookList(list);
+
+      const target = selectName || current || list[0];
+      if (target) {
+        if (target !== current) await openNotebook(target);
+      } else {
+        titleEl.textContent = "no notebooks";
+        editor.value = "";
+        updateTopics();
+        updateStats();
+        if (isPreview) renderPreview();
+      }
+    }
+
+    function renderNotebookList(list) {
+      notebookList.innerHTML = "";
+      if (!list.length) {
+        notebookList.innerHTML = '<li class="empty-hint">No notebooks yet. Click + to create one.</li>';
+        return;
+      }
+
+      list.forEach(name => {
+        const li = document.createElement("li");
+        if (name === current) li.classList.add("active");
+
+        const span = document.createElement("span");
+        span.className = "nb-name";
+        span.textContent = name;
+        span.onclick = () => openNotebook(name);
+
+        const del = document.createElement("button");
+        del.className = "btn-del";
+        del.textContent = "×";
+        del.title = "Delete notebook";
+        del.onclick = async (e) => {
+          e.stopPropagation();
+          if (!confirm(`Delete "${name}"?`)) return;
+          await api(`/api/notebook?name=${encodeURIComponent(name)}`, { method: "DELETE" });
+          if (current === name) current = null;
+          loadNotebooks();
+        };
+
+        li.append(span, del);
+        notebookList.appendChild(li);
+      });
+    }
+
+    async function openNotebook(name, jumpLine = null) {
+      if (saveTimer) {
+        clearTimeout(saveTimer);
+        await saveNow();
+      }
+      const data = await api(`/api/notebook?name=${encodeURIComponent(name)}`);
+      if (data.error) return;
+
+      current = data.name;
+      titleEl.textContent = data.name;
+      editor.value = data.content || "";
+      statusEl.textContent = "encrypted & saved";
+      updateTopics();
+      updateStats();
+      if (isPreview) renderPreview();
+
+      if (!searchInput.value.trim()) {
+        [...notebookList.children].forEach(li => {
+          const nb = li.querySelector(".nb-name");
+          if (nb) li.classList.toggle("active", nb.textContent === current);
+        });
+      }
+
+      if (jumpLine !== null) {
+        const lines = editor.value.split("\n");
+        let idx = 0;
+        for (let i = 0; i < Math.min(jumpLine - 1, lines.length); i++) {
+          idx += lines[i].length + 1;
+        }
+        jumpToLocation(idx, jumpLine - 1);
+      }
+    }
+
+    async function saveNow() {
+      if (!current) return;
+      statusEl.textContent = "encrypting...";
+      const res = await api("/api/notebook", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: current, content: editor.value })
+      });
+      statusEl.textContent = res.ok ? "encrypted & saved" : "save error";
+    }
+
+    function scheduleSave() {
+      statusEl.textContent = "editing...";
+      clearTimeout(saveTimer);
+      saveTimer = setTimeout(saveNow, 400);
+    }
+
+    function updateStats() {
+      const text = editor.value;
+      const trimmed = text.trim();
+      const words = trimmed ? trimmed.split(/\s+/).length : 0;
+      const lines = text ? text.split("\n").length : 0;
+      statsEl.textContent = `${words} words · ${text.length} chars · ${lines} lines`;
+    }
+
+    function updateTopics() {
+      topicList.innerHTML = "";
+      const lines = editor.value.split("\n");
+      let offset = 0;
+      let count = 0;
+
+      lines.forEach((line, lineIdx) => {
+        const m = line.match(/^(#{1,3})(?!#)\s*(\S.*)/);
+        if (m) {
+          count++;
+          const li = document.createElement("li");
+          li.className = `topic-${m[1].length}`;
+          li.textContent = m[2].trim();
+          const targetIndex = offset;
+          li.onclick = () => jumpToLocation(targetIndex, lineIdx);
+          topicList.appendChild(li);
+        }
+        offset += line.length + 1;
+      });
+
+      if (count === 0) {
+        topicList.innerHTML = '<li class="empty-hint">Use # Title in your text to create topics.</li>';
+      }
+    }
+
+    function jumpToLocation(charIndex, lineIdx) {
+      if (isPreview) {
+        const el = preview.querySelector(`[data-line="${lineIdx}"]`);
+        if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+        return;
+      }
+
+      const mirror = document.createElement("div");
+      const style = getComputedStyle(editor);
+      [
+        "fontFamily", "fontSize", "lineHeight", "letterSpacing",
+        "paddingLeft", "paddingRight", "paddingTop", "boxSizing", "wordBreak"
+      ].forEach(p => mirror.style[p] = style[p]);
+
+      mirror.style.position = "absolute";
+      mirror.style.visibility = "hidden";
+      mirror.style.whiteSpace = "pre-wrap";
+      mirror.style.wordWrap = "break-word";
+      mirror.style.width = editor.clientWidth + "px";
+      mirror.textContent = editor.value.slice(0, charIndex) + "\u200b";
+      document.body.appendChild(mirror);
+
+      const y = mirror.scrollHeight - parseFloat(style.lineHeight) - parseFloat(style.paddingTop);
+      document.body.removeChild(mirror);
+
+      editor.focus();
+      editor.setSelectionRange(charIndex, charIndex);
+      editor.scrollTop = Math.max(0, y - 32);
+    }
+
+    // --- Smart formatting helpers ---
+    function wrapSelection(before, after = before, placeholder = "text") {
+      if (isPreview) togglePreview(false);
+      const start = editor.selectionStart;
+      const end = editor.selectionEnd;
+      const selected = editor.value.slice(start, end);
+      const inner = selected || placeholder;
+      const replacement = before + inner + after;
+
+      editor.value = editor.value.slice(0, start) + replacement + editor.value.slice(end);
+      editor.focus();
+      editor.setSelectionRange(start + before.length, start + before.length + inner.length);
+      onContentChanged();
+    }
+
+    function toggleLinePrefix(prefix) {
+      if (isPreview) togglePreview(false);
+      const start = editor.selectionStart;
+      const lineStart = editor.value.lastIndexOf("\n", start - 1) + 1;
+      const lineEndIdx = editor.value.indexOf("\n", lineStart);
+      const lineEnd = lineEndIdx === -1 ? editor.value.length : lineEndIdx;
+      const line = editor.value.slice(lineStart, lineEnd);
+
+      let newLine = line;
+      let delta = 0;
+
+      if (line.startsWith(prefix)) {
+        newLine = line.slice(prefix.length);
+        delta = -prefix.length;
+      } else if (/^#{1,3}\s+/.test(prefix) && /^#{1,3}\s+/.test(line)) {
+        const oldPrefix = line.match(/^#{1,3}\s+/)[0];
+        newLine = prefix + line.slice(oldPrefix.length);
+        delta = prefix.length - oldPrefix.length;
+      } else if ((prefix === "- " || prefix === "- [ ] ") && /^[-*]\s+(?:\[[ xX]\]\s+)?/.test(line)) {
+        const oldPrefix = line.match(/^[-*]\s+(?:\[[ xX]\]\s+)?/)[0];
+        newLine = prefix + line.slice(oldPrefix.length);
+        delta = prefix.length - oldPrefix.length;
+      } else {
+        newLine = prefix + line;
+        delta = prefix.length;
+      }
+
+      editor.value = editor.value.slice(0, lineStart) + newLine + editor.value.slice(lineEnd);
+      const newCursor = Math.max(lineStart, start + delta);
+      editor.focus();
+      editor.setSelectionRange(newCursor, newCursor);
+      onContentChanged();
+    }
+
+    function applyFormat(action) {
+      switch (action) {
+        case "bold": wrapSelection("**", "**", "bold"); break;
+        case "italic": wrapSelection("*", "*", "italic"); break;
+        case "strike": wrapSelection("~~", "~~", "strike"); break;
+        case "code": {
+          const sel = editor.value.slice(editor.selectionStart, editor.selectionEnd);
+          if (sel.includes("\n")) wrapSelection("```\n", "\n```", "code");
+          else wrapSelection("`", "`", "code");
+          break;
+        }
+        case "h1": toggleLinePrefix("# "); break;
+        case "h2": toggleLinePrefix("## "); break;
+        case "h3": toggleLinePrefix("### "); break;
+        case "list": toggleLinePrefix("- "); break;
+        case "task": toggleLinePrefix("- [ ] "); break;
+        case "quote": toggleLinePrefix("> "); break;
+        case "hr": wrapSelection("\n---\n", "", ""); break;
+      }
+    }
+
+    function onContentChanged() {
+      updateTopics();
+      updateStats();
+      scheduleSave();
+    }
+
+    // --- Minimal Markdown Preview ---
+    function escapeHtml(str) {
+      return str
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function formatInline(text) {
+      const codes = [];
+      let s = escapeHtml(text).replace(/`([^`]+)`/g, (_, c) => {
+        codes.push(`<code>${c}</code>`);
+        return `\u0000${codes.length - 1}\u0000`;
+      });
+      s = s.replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>");
+      s = s.replace(/~~(.+?)~~/g, "<del>$1</del>");
+      s = s.replace(/\*(.+?)\*/g, "<em>$1</em>");
+      s = s.replace(/\u0000(\d+)\u0000/g, (_, i) => codes[i]);
+      return s;
+    }
+
+    function renderPreview() {
+      const lines = editor.value.split("\n");
+      const html = [];
+      let inCode = false;
+      let codeBuf = [];
+      let inList = false;
+
+      const closeList = () => {
+        if (inList) { html.push("</ul>"); inList = false; }
+      };
+
+      lines.forEach((line, idx) => {
+        if (line.trim().startsWith("```")) {
+          closeList();
+          if (inCode) {
+            html.push(`<pre><code>${escapeHtml(codeBuf.join("\n"))}</code></pre>`);
+            codeBuf = [];
+            inCode = false;
+          } else {
+            inCode = true;
+          }
+          return;
+        }
+
+        if (inCode) {
+          codeBuf.push(line);
+          return;
+        }
+
+        const heading = line.match(/^(#{1,3})(?!#)\s*(\S.*)/);
+        if (heading) {
+          closeList();
+          const lvl = heading[1].length;
+          html.push(`<h${lvl} data-line="${idx}">${formatInline(heading[2].trim())}</h${lvl}>`);
+          return;
+        }
+
+        if (/^\s*---+\s*$/.test(line)) {
+          closeList();
+          html.push("<hr>");
+          return;
+        }
+
+        const task = line.match(/^\s*[-*]\s+\[([ xX])\]\s*(.*)/);
+        if (task) {
+          if (!inList) { html.push("<ul>"); inList = true; }
+          const checked = task[1].toLowerCase() === "x";
+          html.push(
+            `<li class="task-item ${checked ? "task-done" : ""}" data-line="${idx}">` +
+            `<input type="checkbox" ${checked ? "checked" : ""} data-task-line="${idx}">` +
+            `<span>${formatInline(task[2])}</span></li>`
+          );
+          return;
+        }
+
+        const bullet = line.match(/^\s*[-*]\s+(.*)/);
+        if (bullet) {
+          if (!inList) { html.push("<ul>"); inList = true; }
+          html.push(`<li data-line="${idx}">${formatInline(bullet[1])}</li>`);
+          return;
+        }
+
+        closeList();
+
+        const quote = line.match(/^>\s?(.*)/);
+        if (quote) {
+          html.push(`<blockquote data-line="${idx}">${formatInline(quote[1])}</blockquote>`);
+          return;
+        }
+
+        if (!line.trim()) {
+          html.push("<br>");
+          return;
+        }
+
+        html.push(`<p data-line="${idx}">${formatInline(line)}</p>`);
+      });
+
+      closeList();
+      if (inCode) html.push(`<pre><code>${escapeHtml(codeBuf.join("\n"))}</code></pre>`);
+      preview.innerHTML = html.join("\n");
+    }
+
+    function togglePreview(force = null) {
+      isPreview = force !== null ? force : !isPreview;
+      previewBtn.classList.toggle("active", isPreview);
+      if (isPreview) {
+        renderPreview();
+        editor.style.display = "none";
+        preview.style.display = "block";
+      } else {
+        preview.style.display = "none";
+        editor.style.display = "block";
+        editor.focus();
+      }
+    }
+
+    preview.addEventListener("change", (e) => {
+      const idx = e.target.dataset.taskLine;
+      if (idx === undefined) return;
+      const lines = editor.value.split("\n");
+      const i = Number(idx);
+      lines[i] = e.target.checked
+        ? lines[i].replace(/\[ \]/, "[x]")
+        : lines[i].replace(/\[[xX]\]/, "[ ]");
+      editor.value = lines.join("\n");
+      renderPreview();
+      onContentChanged();
+    });
+
+    document.querySelectorAll(".tb-btn[data-action]").forEach(btn => {
+      btn.addEventListener("click", () => applyFormat(btn.dataset.action));
+    });
+
+    previewBtn.addEventListener("click", () => togglePreview());
+
+    exportBtn.addEventListener("click", () => {
+      if (!current) return;
+      const blob = new Blob([editor.value], { type: "text/plain;charset=utf-8" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = `${current}.txt`;
+      a.click();
+      URL.revokeObjectURL(a.href);
+    });
+
+    lockBtn.addEventListener("click", async () => {
+      if (saveTimer) {
+        clearTimeout(saveTimer);
+        await saveNow();
+      }
+      await api("/api/lock", { method: "POST" }).catch(() => {});
+      editor.value = "";
+      document.body.innerHTML =
+        '<div class="locked-screen"><strong>Vault locked</strong><span>RAM wiped and local server stopped. You can close this tab.</span></div>';
+    });
+
+    titleEl.addEventListener("click", async () => {
+      if (!current) return;
+      const newName = prompt("Rename notebook:", current);
+      if (!newName || !newName.trim() || newName.trim() === current) return;
+
+      if (saveTimer) {
+        clearTimeout(saveTimer);
+        await saveNow();
+      }
+      const res = await api("/api/notebook", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ old_name: current, new_name: newName.trim() })
+      });
+      if (res.ok) {
+        current = res.name;
+        titleEl.textContent = res.name;
+        loadNotebooks(res.name);
+      } else if (res.error) {
+        alert(res.error);
+      }
+    });
+
+    newBtn.onclick = async () => {
+      const name = prompt("New notebook name:");
+      if (!name || !name.trim()) return;
+      const res = await api("/api/notebook", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: name.trim(), content: `# ${name.trim()}\n\n` })
+      });
+      if (res.ok) {
+        searchInput.value = "";
+        await loadNotebooks(res.name);
+      }
+    };
+
+    searchInput.addEventListener("input", () => {
+      clearTimeout(searchTimer);
+      const q = searchInput.value.trim();
+      if (!q) {
+        loadNotebooks(current);
+        return;
+      }
+      searchTimer = setTimeout(async () => {
+        const results = await api(`/api/search?q=${encodeURIComponent(q)}`);
+        notebookList.innerHTML = "";
+        if (!Array.isArray(results) || !results.length) {
+          notebookList.innerHTML = '<li class="empty-hint">No matches found.</li>';
+          return;
+        }
+        results.forEach(item => {
+          const li = document.createElement("li");
+          li.className = "search-item";
+          li.innerHTML = `<span class="nb-name">${escapeHtml(item.name)} :${item.line}</span>` +
+                         `<span class="search-snippet">${escapeHtml(item.snippet)}</span>`;
+          li.onclick = () => openNotebook(item.name, item.line);
+          notebookList.appendChild(li);
+        });
+      }, 180);
+    });
+
+    editor.addEventListener("input", onContentChanged);
+
+    editor.addEventListener("keydown", (e) => {
+      const mod = e.ctrlKey || e.metaKey;
+
+      if (mod && e.key.toLowerCase() === "b") { e.preventDefault(); applyFormat("bold"); return; }
+      if (mod && e.key.toLowerCase() === "i") { e.preventDefault(); applyFormat("italic"); return; }
+      if (mod && e.key.toLowerCase() === "e") { e.preventDefault(); applyFormat("code"); return; }
+      if (mod && e.shiftKey && e.key.toLowerCase() === "x") { e.preventDefault(); applyFormat("strike"); return; }
+
+      if (e.key === "Tab") {
+        e.preventDefault();
+        const s = editor.selectionStart;
+        editor.value = editor.value.slice(0, s) + "  " + editor.value.slice(editor.selectionEnd);
+        editor.selectionStart = editor.selectionEnd = s + 2;
+        onContentChanged();
+        return;
+      }
+
+      if (e.key === "Enter") {
+        const pos = editor.selectionStart;
+        const lineStart = editor.value.lastIndexOf("\n", pos - 1) + 1;
+        const line = editor.value.slice(lineStart, pos);
+        const m = line.match(/^(\s*(?:[-*]\s+\[[ xX]\]|[-*])\s+)(.*)$/);
+        if (m) {
+          e.preventDefault();
+          if (!m[2].trim()) {
+            editor.value = editor.value.slice(0, lineStart) + editor.value.slice(pos);
+            editor.setSelectionRange(lineStart, lineStart);
+          } else {
+            const nextPrefix = "\n" + m[1].replace(/\[[xX]\]/, "[ ]");
+            editor.value = editor.value.slice(0, pos) + nextPrefix + editor.value.slice(editor.selectionEnd);
+            editor.setSelectionRange(pos + nextPrefix.length, pos + nextPrefix.length);
+          }
+          onContentChanged();
+        }
+      }
+    });
+
+    document.addEventListener("keydown", (e) => {
+      const mod = e.ctrlKey || e.metaKey;
+      if (mod && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        clearTimeout(saveTimer);
+        saveNow();
+      } else if (mod && e.key.toLowerCase() === "p") {
+        e.preventDefault();
+        togglePreview();
+      } else if (mod && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        searchInput.focus();
+        searchInput.select();
+      }
+    });
+
+    loadNotebooks();
+  </script>
+</body>
+</html>

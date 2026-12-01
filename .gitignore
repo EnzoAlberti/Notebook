@@ -1,0 +1,14 @@
+# Plaintext & encrypted vaults (never push to code branch)
+notebooks/
+vault.enc
+vault.enc.tmp
+vault.key.enc
+vault.key.enc.tmp
+vault.sha256
+
+# Local sync config & private vault mirror
+sync.conf
+.vault-repo/
+
+__pycache__/
+*.pyc
